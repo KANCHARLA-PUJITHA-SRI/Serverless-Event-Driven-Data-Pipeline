@@ -1,0 +1,417 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Serverless event pipeline - API Gateway -> SQS (+DLQ) -> Java Lambda -> RDS MySQL,
+  plus a read-only /metrics API for the React dashboard and a CloudWatch dashboard.
+  Everything lives in its own new VPC, so nothing here touches your other AWS resources.
+
+Parameters:
+  Prefix:
+    Type: String
+    Default: epipe
+    AllowedPattern: "[a-z][a-z0-9-]{1,14}"
+    Description: Short lowercase name added to every resource (queues, functions, DB).
+  DBUsername:
+    Type: String
+    Default: admin
+    AllowedPattern: "[a-zA-Z][a-zA-Z0-9_]{0,15}"
+  DBPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+    MaxLength: 41
+    AllowedPattern: "[^/@\" ]*"
+    Description: 8-41 characters, no spaces and none of / @ "
+  DBInstanceClass:
+    Type: String
+    Default: db.t3.micro
+  DBEngineVersion:
+    Type: String
+    Default: "8.4"
+    Description: MySQL major version (8.0 is already past RDS standard support). Pin a minor like 8.4.8 if you prefer.
+  AllowedOrigins:
+    Type: String
+    Default: "http://localhost:5173"
+    Description: Browser origins allowed to call the API (CORS). Separate several with a semicolon.
+  MaxReceiveCount:
+    Type: Number
+    Default: 3
+    Description: Failed attempts before a message moves to the dead-letter queue.
+
+Resources:
+  # ---------------------------------------------------------------- Network
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-vpc" }]
+
+  SubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-private-a" }]
+
+  SubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-private-b" }]
+
+  LambdaSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Lambda functions
+      VpcId: !Ref Vpc
+
+  DbSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: MySQL reachable only from the Lambda security group
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref LambdaSG
+
+  EndpointSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTPS from Lambda to the SQS VPC endpoint
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !Ref LambdaSG
+
+  # Lets dashboard-api call SQS from inside the VPC without a NAT gateway.
+  SqsEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.sqs"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref SubnetA, !Ref SubnetB]
+      SecurityGroupIds: [!Ref EndpointSG]
+
+  # --------------------------------------------------------------- Database
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Private subnets for the event database
+      SubnetIds: [!Ref SubnetA, !Ref SubnetB]
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub "${Prefix}-db"
+      Engine: mysql
+      EngineVersion: !Ref DBEngineVersion
+      DBInstanceClass: !Ref DBInstanceClass
+      AllocatedStorage: "20"
+      StorageType: gp3
+      DBName: event_pipeline
+      MasterUsername: !Ref DBUsername
+      MasterUserPassword: !Ref DBPassword
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups: [!Ref DbSG]
+      PubliclyAccessible: false
+      MultiAZ: false
+      BackupRetentionPeriod: 0
+      DeletionProtection: false
+
+  # ----------------------------------------------------------------- Queues
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${Prefix}-events-dlq"
+      MessageRetentionPeriod: 1209600
+
+  MainQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${Prefix}-events-queue"
+      MessageRetentionPeriod: 345600
+      # At least 6x the processor Lambda timeout (30s).
+      VisibilityTimeout: 180
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
+        maxReceiveCount: !Ref MaxReceiveCount
+
+  # ------------------------------------------------------------------- IAM
+  ProcessorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
+      Policies:
+        - PolicyName: read-main-queue
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes]
+                Resource: !GetAtt MainQueue.Arn
+
+  DashboardRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
+      Policies:
+        - PolicyName: queue-depth
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: sqs:GetQueueAttributes
+                Resource: [!GetAtt MainQueue.Arn, !GetAtt DeadLetterQueue.Arn]
+
+  ApiToSqsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: apigateway.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: send-to-main-queue
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt MainQueue.Arn
+
+  # ----------------------------------------------------------- Log groups
+  ProcessorLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${Prefix}-event-processor"
+      RetentionInDays: 14
+
+  DashboardLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${Prefix}-dashboard-api"
+      RetentionInDays: 14
+
+  DbInitLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${Prefix}-db-init"
+      RetentionInDays: 14
+
+  # ---------------------------------------------------------------- Lambdas
+  # "Code" is a local path; `aws cloudformation package` uploads it to S3 (scripts/deploy-all.sh).
+  ProcessorFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: ProcessorLogs
+    Properties:
+      FunctionName: !Sub "${Prefix}-event-processor"
+      Runtime: java21
+      Handler: com.example.EventProcessor::handleRequest
+      Code: ../build/event-processor.zip
+      MemorySize: 512
+      Timeout: 30
+      Role: !GetAtt ProcessorRole.Arn
+      VpcConfig:
+        SecurityGroupIds: [!Ref LambdaSG]
+        SubnetIds: [!Ref SubnetA, !Ref SubnetB]
+      Environment:
+        Variables:
+          DB_HOST: !GetAtt Database.Endpoint.Address
+          DB_PORT: !GetAtt Database.Endpoint.Port
+          DB_NAME: event_pipeline
+          DB_USERNAME: !Ref DBUsername
+          DB_PASSWORD: !Ref DBPassword
+
+  DbInitFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: DbInitLogs
+    Properties:
+      FunctionName: !Sub "${Prefix}-db-init"
+      Runtime: java21
+      Handler: com.example.DbInit::handleRequest
+      Code: ../build/event-processor.zip
+      MemorySize: 512
+      Timeout: 60
+      Role: !GetAtt ProcessorRole.Arn
+      VpcConfig:
+        SecurityGroupIds: [!Ref LambdaSG]
+        SubnetIds: [!Ref SubnetA, !Ref SubnetB]
+      Environment:
+        Variables:
+          DB_HOST: !GetAtt Database.Endpoint.Address
+          DB_PORT: !GetAtt Database.Endpoint.Port
+          DB_NAME: event_pipeline
+          DB_USERNAME: !Ref DBUsername
+          DB_PASSWORD: !Ref DBPassword
+
+  DashboardFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: [DashboardLogs, SqsEndpoint]
+    Properties:
+      FunctionName: !Sub "${Prefix}-dashboard-api"
+      Runtime: java21
+      Handler: com.example.MetricsHandler::handleRequest
+      Code: ../build/event-processor.zip
+      MemorySize: 512
+      Timeout: 15
+      Role: !GetAtt DashboardRole.Arn
+      VpcConfig:
+        SecurityGroupIds: [!Ref LambdaSG]
+        SubnetIds: [!Ref SubnetA, !Ref SubnetB]
+      Environment:
+        Variables:
+          DB_HOST: !GetAtt Database.Endpoint.Address
+          DB_PORT: !GetAtt Database.Endpoint.Port
+          DB_NAME: event_pipeline
+          DB_USERNAME: !Ref DBUsername
+          DB_PASSWORD: !Ref DBPassword
+          MAIN_QUEUE_URL: !Ref MainQueue
+          DLQ_URL: !Ref DeadLetterQueue
+
+  QueueToProcessor:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt MainQueue.Arn
+      FunctionName: !Ref ProcessorFunction
+      BatchSize: 1
+      Enabled: true
+      FunctionResponseTypes: [ReportBatchItemFailures]
+
+  # ------------------------------------------------------------ API Gateway
+  Api:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub "${Prefix}-event-ingestion-api"
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins: !Split [";", !Ref AllowedOrigins]
+        AllowMethods: [GET, POST, OPTIONS]
+        AllowHeaders: [content-type]
+
+  IngestIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: AWS_PROXY
+      IntegrationSubtype: SQS-SendMessage
+      PayloadFormatVersion: "1.0"
+      CredentialsArn: !GetAtt ApiToSqsRole.Arn
+      RequestParameters:
+        QueueUrl: !Ref MainQueue
+        MessageBody: "$request.body"
+
+  IngestRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: "POST /events"
+      Target: !Sub "integrations/${IngestIntegration}"
+
+  MetricsIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt DashboardFunction.Arn
+      PayloadFormatVersion: "2.0"
+
+  MetricsRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: "GET /metrics"
+      Target: !Sub "integrations/${MetricsIntegration}"
+
+  MetricsInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref DashboardFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/*/GET/metrics"
+
+  ApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    DependsOn: [IngestRoute, MetricsRoute]
+    Properties:
+      ApiId: !Ref Api
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 50
+        ThrottlingRateLimit: 25
+
+  # ------------------------------------------------------------- CloudWatch
+  DlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Prefix}-dlq-has-messages"
+      AlarmDescription: A message failed repeatedly and is waiting in the dead-letter queue.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt DeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  MonitoringDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "${Prefix}-event-pipeline"
+      DashboardBody: !Sub |
+        {"widgets":[
+          {"type":"metric","x":0,"y":0,"width":12,"height":6,"properties":{"title":"Processor Lambda","region":"${AWS::Region}","stat":"Sum","period":60,"metrics":[["AWS/Lambda","Invocations","FunctionName","${ProcessorFunction}"],["AWS/Lambda","Errors","FunctionName","${ProcessorFunction}"]]}},
+          {"type":"metric","x":12,"y":0,"width":12,"height":6,"properties":{"title":"Processor duration (ms)","region":"${AWS::Region}","stat":"Average","period":60,"metrics":[["AWS/Lambda","Duration","FunctionName","${ProcessorFunction}"]]}},
+          {"type":"metric","x":0,"y":6,"width":12,"height":6,"properties":{"title":"Main queue","region":"${AWS::Region}","stat":"Maximum","period":60,"metrics":[["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${MainQueue.QueueName}"],["AWS/SQS","ApproximateNumberOfMessagesNotVisible","QueueName","${MainQueue.QueueName}"]]}},
+          {"type":"metric","x":12,"y":6,"width":12,"height":6,"properties":{"title":"Dead-letter queue","region":"${AWS::Region}","stat":"Maximum","period":60,"metrics":[["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${DeadLetterQueue.QueueName}"]]}}
+        ]}
+
+Outputs:
+  ApiUrl:
+    Value: !GetAtt Api.ApiEndpoint
+  MainQueueUrl:
+    Value: !Ref MainQueue
+  DlqUrl:
+    Value: !Ref DeadLetterQueue
+  DbEndpoint:
+    Value: !GetAtt Database.Endpoint.Address
+  DbInitFunctionName:
+    Value: !Ref DbInitFunction
+  ProcessorFunctionName:
+    Value: !Ref ProcessorFunction
+  DashboardFunctionName:
+    Value: !Ref DashboardFunction
+  CloudWatchDashboardUrl:
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Prefix}-event-pipeline"
